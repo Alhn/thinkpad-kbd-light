@@ -3,3 +3,7 @@
 # Without this they import VCRUNTIME140.dll, which is part of the Visual C++
 # Redistributable rather than the OS, and is not present on a clean install.
 rustflags = ["-C", "target-feature=+crt-static"]
+
+# Same idea for the GNU toolchain (used where MSVC Build Tools are unavailable).
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "target-feature=+crt-static"]

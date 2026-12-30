@@ -28,7 +28,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 /// The whole period is watched, not just until the first hide: the popup can be shown
 /// more than once for a single change (it animates), and stopping early let the re-show
 /// through as a visible flash.
-const WINDOW: Duration = Duration::from_millis(700);
+const WINDOW: Duration = Duration::from_millis(3000);
 
 /// Gap between checks while watching. Tight enough that a show is caught within a frame.
 const CHECK: Duration = Duration::from_millis(2);

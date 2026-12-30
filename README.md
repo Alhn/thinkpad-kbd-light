@@ -12,6 +12,15 @@ profiles for AC and battery.
 job — light on input, dim and off on idle, AC/battery profiles, re-applying the level after
 sleep, and a settings window.
 
+## Fork changes
+
+Based on upstream [4piu/thinkpad-kbd-light](https://github.com/4piu/thinkpad-kbd-light) v0.1.0:
+
+- `src/osd.rs`: widened the OSD watch window from 700 ms to 3000 ms, so the Lenovo `tposd`
+  popup is reliably hidden even when it appears late on a timed dim/off.
+- `.cargo/config.toml`: added `x86_64-pc-windows-gnu` rustflags (static CRT), so the
+  project can also be built with the GNU toolchain where MSVC Build Tools are unavailable.
+
 <p align="center"><img src="docs/settings-window.png" width="486" alt="The settings window, with AC and Battery profiles side by side"></p>
 
 ## How it works
