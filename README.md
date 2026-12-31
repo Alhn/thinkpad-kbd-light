@@ -16,10 +16,11 @@ sleep, and a settings window.
 
 Based on upstream [4piu/thinkpad-kbd-light](https://github.com/4piu/thinkpad-kbd-light) v0.1.0:
 
-- `src/osd.rs`: the OSD watcher now hides `tposd`'s popup within ~1 ms of it appearing
-  (1 ms timer resolution and high thread priority instead of the default 15.6 ms tick,
-  which let flashes through) and watches for 5000 ms to cover the popup's ~3 s lifetime,
-  including the second show `tposd` does about a second in.
+- `src/osd.rs`: OSD suppression rewritten. Before each backlight write the hidden `tposd`
+  popup window is clipped to an empty window region (`SetWindowRgn`), so it renders zero
+  pixels even while shown (verified by screen-pixel sampling across the whole ~3 s show);
+  a 1 ms watcher hides any new popup window as a fallback and restores the regions after
+  5000 ms.
 - `.cargo/config.toml`: added `x86_64-pc-windows-gnu` rustflags (static CRT), so the
   project can also be built with the GNU toolchain where MSVC Build Tools are unavailable.
 
