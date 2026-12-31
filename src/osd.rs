@@ -13,94 +13,118 @@
 //! `tposd`'s visible windows immediately before writing, then hide anything that appears
 //! afterwards. Fn+Space still shows its OSD, because for that we never write.
 //!
-//! Two things about how `tposd` draws the popup matter here (measured on an X1 Carbon 6th):
+//! What the popup looks like when measured on an X1 Carbon 6th:
 //!
-//! * It is a **child** window of a persistent 1x1 top-level host that `tposd` shows at
-//!   startup and never hides. Top-level enumeration alone sees only that host — always
-//!   visible, so always in the snapshot — so the popup itself was never found. The walk has
-//!   to descend into child windows.
-//! * Reactively hiding the child is not enough on its own: `tposd` shows the popup a second
-//!   time about a second later, and when the 2 ms poll slips (Windows' default 15.6 ms timer
-//!   granularity) the popup stays on screen for a couple of frames. Hiding the **host**
-//!   while armed closes that gap completely: a child with WS_VISIBLE is not drawn while an
-//!   ancestor is hidden, and `tposd` never touches the host's own visibility when it shows
-//!   the popup. The host is restored when the watch ends.
+//! * It is a small (75x70) `WS_POPUP` window, owned by a persistent 1x1 helper window that
+//!   `tposd` shows at startup and never hides. Being owned rather than parented, it is a
+//!   top-level window itself; the walk also descends into real child windows in case a
+//!   different `tposd` build parents it.
+//! * For one backlight change `tposd` shows it *twice*: once immediately, then again about a
+//!   second later (the fade animation). A watcher that stops after the first hide lets the
+//!   second show through, so watch for the whole ~3 s the popup lives.
+//! * The gap between show and hide is what matters. With the default 15.6 ms Windows timer
+//!   granularity, `sleep(2ms)` really slept 15-47 ms and the re-show was visible as a
+//!   flash. The watcher therefore asks for 1 ms timer resolution while armed and runs at
+//!   high thread priority; it then hides within ~2 ms, inside one frame.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetWindowThreadProcessId, IsWindowVisible, ShowWindow, SW_HIDE,
-    SW_SHOWNOACTIVATE,
 };
 
 /// How long after a write to keep watching for the popup.
 ///
-/// The whole period is watched, not just until the first hide: the popup can be shown
-/// more than once for a single change (it animates), and stopping early let the re-show
-/// through as a visible flash. tposd keeps the popup up for about 3 s, so watch past that.
+/// The whole period is watched, not just until the first hide: the popup is shown more than
+/// once for a single change, and stopping early let the re-show through as a visible flash.
+/// tposd keeps the popup up for about 3 s, so watch past that.
 const WINDOW: Duration = Duration::from_millis(5000);
 
-/// Gap between checks while watching.
+/// Gap between checks while watching. Tight enough that a show is caught within a frame.
 const CHECK: Duration = Duration::from_millis(2);
 /// How often to re-check which process is `tposd.exe`; it can be restarted.
 const PID_TTL: Duration = Duration::from_secs(30);
 
-struct Walk {
-    pid: u32,
-    /// Every top-level window of the process, visible or not.
-    tops: Vec<HWND>,
-    /// Every visible window of the process, top-level and child alike.
-    visible: Vec<HWND>,
+/// Watchers currently relying on 1 ms timer resolution.
+///
+/// `timeBeginPeriod` is per-process and reference-counted here so overlapping watches
+/// (a fast dim followed by a keypress restore) cannot restore the old tick early.
+static TIMER_USERS: AtomicUsize = AtomicUsize::new(0);
+
+fn acquire_timer() {
+    if TIMER_USERS.fetch_add(1, Ordering::SeqCst) == 0 {
+        // SAFETY: plain WinMM call, matched by release_timer.
+        unsafe {
+            timeBeginPeriod(1);
+        }
+    }
 }
 
-unsafe extern "system" fn walk_child(hwnd: HWND, lparam: LPARAM) -> i32 {
-    // SAFETY: lparam is the &mut Walk handed to EnumWindows below.
-    let ctx = unsafe { &mut *(lparam as *mut Walk) };
+fn release_timer() {
+    if TIMER_USERS.fetch_sub(1, Ordering::SeqCst) == 1 {
+        // SAFETY: plain WinMM call, matches the acquire above.
+        unsafe {
+            timeEndPeriod(1);
+        }
+    }
+}
+
+struct Collect {
+    pid: u32,
+    out: Vec<HWND>,
+}
+
+unsafe extern "system" fn collect_child(hwnd: HWND, lparam: LPARAM) -> i32 {
+    // SAFETY: lparam is the &mut Collect handed to EnumWindows below.
+    let ctx = unsafe { &mut *(lparam as *mut Collect) };
     let mut pid = 0u32;
     // SAFETY: hwnd comes from the enumerator; pid is a valid out-param.
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
-            ctx.visible.push(hwnd);
+            ctx.out.push(hwnd);
         }
     }
     1
 }
 
-unsafe extern "system" fn walk_top(hwnd: HWND, lparam: LPARAM) -> i32 {
-    // SAFETY: lparam is the &mut Walk handed to EnumWindows below.
-    let ctx = unsafe { &mut *(lparam as *mut Walk) };
+unsafe extern "system" fn collect_top(hwnd: HWND, lparam: LPARAM) -> i32 {
+    // SAFETY: lparam is the &mut Collect handed to EnumWindows below.
+    let ctx = unsafe { &mut *(lparam as *mut Collect) };
     let mut pid = 0u32;
     // SAFETY: hwnd comes from the enumerator; pid is a valid out-param.
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == ctx.pid {
-            ctx.tops.push(hwnd);
             if IsWindowVisible(hwnd) != 0 {
-                ctx.visible.push(hwnd);
+                ctx.out.push(hwnd);
             }
-            // EnumChildWindows walks every descendant of hwnd, whoever owns it.
-            EnumChildWindows(hwnd, Some(walk_child), lparam);
+            // Real children of tposd's windows, in case a build parents the popup.
+            EnumChildWindows(hwnd, Some(collect_child), lparam);
         }
     }
     1
 }
 
-fn walk(pid: u32) -> Walk {
-    let mut ctx = Walk {
+fn visible_windows_of(pid: u32) -> Vec<HWND> {
+    let mut ctx = Collect {
         pid,
-        tops: Vec::new(),
-        visible: Vec::new(),
+        out: Vec::new(),
     };
     // SAFETY: the callbacks only touch `ctx`, which outlives the call.
     unsafe {
-        EnumWindows(Some(walk_top), &mut ctx as *mut Walk as LPARAM);
+        EnumWindows(Some(collect_top), &mut ctx as *mut Collect as LPARAM);
     }
-    ctx
+    ctx.out
 }
 
 fn find_tposd() -> Option<u32> {
@@ -165,39 +189,28 @@ impl OsdSuppressor {
         // Anything already on screen is not ours to hide. HWND is a raw pointer and so
         // not `Send`; the watcher only ever passes these back to Win32, so carry them as
         // integers across the thread boundary.
-        let before: Vec<usize> = walk(pid).visible.into_iter().map(|h| h as usize).collect();
+        let before: Vec<usize> = visible_windows_of(pid)
+            .into_iter()
+            .map(|h| h as usize)
+            .collect();
 
         std::thread::spawn(move || {
-            // Hosts we hid and must put back when the watch ends.
-            let mut hidden_hosts: Vec<usize> = Vec::new();
+            acquire_timer();
+            // SAFETY: handle to this very thread; the priority is reverted with the thread.
+            unsafe {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+            }
             let deadline = Instant::now() + WINDOW;
             while Instant::now() < deadline {
-                let w = walk(pid);
-                // Hide any host that was on screen when we armed, so the popup child
-                // cannot paint even for a frame while it is being shown.
-                for hwnd in &w.tops {
-                    let h = *hwnd as usize;
-                    if before.contains(&h) && !hidden_hosts.contains(&h) {
-                        // SAFETY: hiding a top-level window in the same user session.
-                        unsafe { ShowWindow(*hwnd, SW_HIDE) };
-                        hidden_hosts.push(h);
-                    }
-                }
-                // Anything new that slipped out anyway (a fresh top-level, or a child
-                // whose host was re-shown) is hidden too.
-                for hwnd in &w.visible {
-                    if !before.contains(&(*hwnd as usize)) {
+                for hwnd in visible_windows_of(pid) {
+                    if !before.contains(&(hwnd as usize)) {
                         // SAFETY: hiding a window in the same user session.
-                        unsafe { ShowWindow(*hwnd, SW_HIDE) };
+                        unsafe { ShowWindow(hwnd, SW_HIDE) };
                     }
                 }
                 std::thread::sleep(CHECK);
             }
-            // Put the hosts back exactly as they were; they are 1x1 transparent helpers.
-            for h in hidden_hosts {
-                // SAFETY: still a window in this session (we only ever hid it).
-                unsafe { ShowWindow(h as HWND, SW_SHOWNOACTIVATE) };
-            }
+            release_timer();
         });
     }
 }

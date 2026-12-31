@@ -23,6 +23,7 @@ serde_json = "1"
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",      # HBRUSH, referenced by WNDCLASSEXW
+    "Win32_Media",             # timeBeginPeriod for the OSD watcher's 1 ms tick
     "Win32_Security",          # SECURITY_ATTRIBUTES, referenced by CreateFileW
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
