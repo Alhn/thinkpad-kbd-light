@@ -16,8 +16,10 @@ sleep, and a settings window.
 
 Based on upstream [4piu/thinkpad-kbd-light](https://github.com/4piu/thinkpad-kbd-light) v0.1.0:
 
-- `src/osd.rs`: widened the OSD watch window from 700 ms to 3000 ms, so the Lenovo `tposd`
-  popup is reliably hidden even when it appears late on a timed dim/off.
+- `src/osd.rs`: the OSD watcher now hides `tposd`'s popup within ~1 ms of it appearing
+  (1 ms timer resolution and high thread priority instead of the default 15.6 ms tick,
+  which let flashes through) and watches for 5000 ms to cover the popup's ~3 s lifetime,
+  including the second show `tposd` does about a second in.
 - `.cargo/config.toml`: added `x86_64-pc-windows-gnu` rustflags (static CRT), so the
   project can also be built with the GNU toolchain where MSVC Build Tools are unavailable.
 
