@@ -9,9 +9,10 @@
 //! not whether to notify), and the only registry values under `Software\Lenovo\
 //! OnScreenDisplay` are state rather than preferences.
 //!
-//! So instead we hide the popup, and only the one our own write caused: take a snapshot of
-//! `tposd`'s visible windows immediately before writing, then hide anything that appears
-//! afterwards. Fn+Space still shows its OSD, because for that we never write.
+//! So instead we keep the popup off the screen, and only the one our own write caused:
+//! anything already visible when we write belongs to the user (Fn+Space), so the popup
+//! window is blanked and hidden only while we are driving a change. Fn+Space still shows
+//! its OSD, because for that we never write.
 //!
 //! What the popup looks like when measured on an X1 Carbon 6th:
 //!
@@ -20,17 +21,24 @@
 //!   top-level window itself; the walk also descends into real child windows in case a
 //!   different `tposd` build parents it.
 //! * For one backlight change `tposd` shows it *twice*: once immediately, then again about a
-//!   second later (the fade animation). A watcher that stops after the first hide lets the
-//!   second show through, so watch for the whole ~3 s the popup lives.
-//! * The gap between show and hide is what matters. With the default 15.6 ms Windows timer
-//!   granularity, `sleep(2ms)` really slept 15-47 ms and the re-show was visible as a
-//!   flash. The watcher therefore asks for 1 ms timer resolution while armed and runs at
-//!   high thread priority; it then hides within ~2 ms, inside one frame.
+//!   second later (the fade animation), for about 3 s in total.
+//! * Reactively hiding it with `ShowWindow` is not enough. Even when the watcher is fast
+//!   enough to hide it within 1-3 ms, a window that becomes visible can still be picked up
+//!   by DWM in the next vsync before the hide lands, giving a one-frame (16 ms) flash every
+//!   few changes. So the window is neutralised *before* the write: its window region is set
+//!   to the empty rectangle while it is hidden (`SetWindowRgn`), which clips it to zero
+//!   pixels. `tposd` then shows the popup as usual but nothing draws — verified by sampling
+//!   screen pixels across the whole show: identical to the desktop behind. The region is
+//!   restored to the full window when the watch ends.
+//! * The watcher still hides any new window that appears (a fallback, and enough to catch a
+//!   recreated popup within a frame), at 1 ms timer resolution and high thread priority.
 
+use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM};
+use windows_sys::Win32::Graphics::Gdi::{CreateRectRgn, SetWindowRgn};
 use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -44,9 +52,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 /// How long after a write to keep watching for the popup.
 ///
-/// The whole period is watched, not just until the first hide: the popup is shown more than
-/// once for a single change, and stopping early let the re-show through as a visible flash.
-/// tposd keeps the popup up for about 3 s, so watch past that.
+/// The whole period is watched because the popup is shown more than once for a single
+/// change. tposd keeps it up for about 3 s, so watch past that.
 const WINDOW: Duration = Duration::from_millis(5000);
 
 /// Gap between checks while watching. Tight enough that a show is caught within a frame.
@@ -78,9 +85,32 @@ fn release_timer() {
     }
 }
 
+/// Clip a window to zero pixels: it can be shown, painted and composited, and nothing lands
+/// on screen. `bRedraw` is false because the window is hidden while this is applied.
+fn blank_window(hwnd: HWND) {
+    // SAFETY: CreateRectRgn returns an owned region; SetWindowRgn takes ownership on
+    // success, so the region must not be deleted here.
+    unsafe {
+        let rgn = CreateRectRgn(0, 0, 0, 0);
+        SetWindowRgn(hwnd, rgn, 0);
+    }
+}
+
+/// Give the window its full area back (a null region means the whole window).
+fn unblank_window(hwnd: HWND) {
+    // SAFETY: null region is the documented way to reset the window region; the window
+    // belongs to tposd in the same session.
+    unsafe {
+        SetWindowRgn(hwnd, ptr::null_mut(), 1);
+    }
+}
+
 struct Collect {
     pid: u32,
-    out: Vec<HWND>,
+    /// Every window of the process, visible or not.
+    all: Vec<HWND>,
+    /// The subset currently visible on screen.
+    visible: Vec<HWND>,
 }
 
 unsafe extern "system" fn collect_child(hwnd: HWND, lparam: LPARAM) -> i32 {
@@ -90,8 +120,11 @@ unsafe extern "system" fn collect_child(hwnd: HWND, lparam: LPARAM) -> i32 {
     // SAFETY: hwnd comes from the enumerator; pid is a valid out-param.
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid == ctx.pid && IsWindowVisible(hwnd) != 0 {
-            ctx.out.push(hwnd);
+        if pid == ctx.pid {
+            ctx.all.push(hwnd);
+            if IsWindowVisible(hwnd) != 0 {
+                ctx.visible.push(hwnd);
+            }
         }
     }
     1
@@ -105,8 +138,9 @@ unsafe extern "system" fn collect_top(hwnd: HWND, lparam: LPARAM) -> i32 {
     unsafe {
         GetWindowThreadProcessId(hwnd, &mut pid);
         if pid == ctx.pid {
+            ctx.all.push(hwnd);
             if IsWindowVisible(hwnd) != 0 {
-                ctx.out.push(hwnd);
+                ctx.visible.push(hwnd);
             }
             // Real children of tposd's windows, in case a build parents the popup.
             EnumChildWindows(hwnd, Some(collect_child), lparam);
@@ -115,16 +149,17 @@ unsafe extern "system" fn collect_top(hwnd: HWND, lparam: LPARAM) -> i32 {
     1
 }
 
-fn visible_windows_of(pid: u32) -> Vec<HWND> {
+fn windows_of(pid: u32) -> Collect {
     let mut ctx = Collect {
         pid,
-        out: Vec::new(),
+        all: Vec::new(),
+        visible: Vec::new(),
     };
     // SAFETY: the callbacks only touch `ctx`, which outlives the call.
     unsafe {
         EnumWindows(Some(collect_top), &mut ctx as *mut Collect as LPARAM);
     }
-    ctx.out
+    ctx
 }
 
 fn find_tposd() -> Option<u32> {
@@ -159,7 +194,7 @@ fn find_tposd() -> Option<u32> {
     }
 }
 
-/// Hides the OSD popup caused by our own backlight writes.
+/// Keeps `tposd`'s popup off screen for backlight writes we are about to make.
 #[derive(Default)]
 pub struct OsdSuppressor {
     pid: Option<u32>,
@@ -173,9 +208,10 @@ impl OsdSuppressor {
 
     /// Call immediately *before* writing a level.
     ///
-    /// Spawns a short-lived watcher rather than doing the work inline: the popup has to be
-    /// caught within a frame to avoid a visible flash, and polling that tightly on the UI
-    /// thread would stall the tray for several seconds on every level change.
+    /// The popup window (hidden at this point) is blanked here, synchronously, so it is
+    /// already zero pixels when `tposd` reacts to the write. Watching and restoring happen
+    /// on a short-lived thread rather than the UI thread, which would otherwise stall for
+    /// the watch duration on every level change.
     pub fn arm(&mut self, now: Instant) {
         let stale = self
             .pid_checked
@@ -186,13 +222,21 @@ impl OsdSuppressor {
         }
         let Some(pid) = self.pid else { return };
 
-        // Anything already on screen is not ours to hide. HWND is a raw pointer and so
-        // not `Send`; the watcher only ever passes these back to Win32, so carry them as
-        // integers across the thread boundary.
-        let before: Vec<usize> = visible_windows_of(pid)
-            .into_iter()
-            .map(|h| h as usize)
-            .collect();
+        // Anything already on screen belongs to the user (Fn+Space) and is left alone.
+        // HWND is a raw pointer and so not `Send`; the watcher only ever passes these back
+        // to Win32, so carry them as integers across the thread boundary.
+        let w = windows_of(pid);
+        let before: Vec<usize> = w.visible.iter().map(|&h| h as usize).collect();
+
+        // Blank every hidden tposd window: among them is the popup, which tposd is about to
+        // show. It is a no-op on the persistent helpers and costs a few GDI calls per write.
+        let mut blanked: Vec<usize> = Vec::new();
+        for &hwnd in &w.all {
+            if !before.contains(&(hwnd as usize)) {
+                blank_window(hwnd);
+                blanked.push(hwnd as usize);
+            }
+        }
 
         std::thread::spawn(move || {
             acquire_timer();
@@ -202,13 +246,27 @@ impl OsdSuppressor {
             }
             let deadline = Instant::now() + WINDOW;
             while Instant::now() < deadline {
-                for hwnd in visible_windows_of(pid) {
+                let w = windows_of(pid);
+                // New windows created while we watch get blanked too.
+                for &hwnd in &w.all {
+                    let h = hwnd as usize;
+                    if !before.contains(&h) && !blanked.contains(&h) {
+                        blank_window(hwnd);
+                        blanked.push(h);
+                    }
+                }
+                // Fallback: hide anything new that is on screen anyway.
+                for &hwnd in &w.visible {
                     if !before.contains(&(hwnd as usize)) {
                         // SAFETY: hiding a window in the same user session.
                         unsafe { ShowWindow(hwnd, SW_HIDE) };
                     }
                 }
                 std::thread::sleep(CHECK);
+            }
+            // Give the windows their area back; the popup is hidden again by then.
+            for h in blanked {
+                unblank_window(h as HWND);
             }
             release_timer();
         });
